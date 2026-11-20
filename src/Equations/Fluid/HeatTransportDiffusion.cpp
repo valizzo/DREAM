@@ -68,7 +68,7 @@ bool HeatTransportDiffusion::GridRebuilt() {
 void HeatTransportDiffusion::Rebuild(
     const real_t t, const real_t, FVM::UnknownQuantityHandler *unknowns
 ) {
-    const real_t *D = this->coeffD->Eval(t);
+    const real_t *D = this->GetBaseDiffusion(t);
     const len_t nr = this->grid->GetNr();
 
     const real_t *ncold = unknowns->GetUnknownData(this->id_n_cold);

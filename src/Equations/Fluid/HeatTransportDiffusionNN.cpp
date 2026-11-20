@@ -66,7 +66,7 @@ struct HeatTransportDiffusionNN::Implementation {
     std::unique_ptr<Ort::Session> session;
     std::string modelPath;
     len_t nr,nmodel,window,mainIon=0;
-    real_t cadence,Tref,psiScale,psiOffset,minorRadius;
+    real_t cadence,psiScale,psiOffset,minorRadius;
     real_t previousTime=0,initialEnergy=0,initialCurrent=0,previousEnergy=0,previousCurrent=0;
     real_t nePeak=0,tePeak=0,psiPeak=0,pressurePeak=0,jPeak=0,quenchTime=0;
     bool ready=false;
@@ -90,12 +90,11 @@ struct HeatTransportDiffusionNN::Implementation {
         nmodel=modelPoints;
         window=historyLength;
         cadence=settings->GetReal(path+"/nn/time_step");
-        Tref=settings->GetReal(path+"/nn/T_ref");
         psiScale=settings->GetReal(path+"/nn/psi_scale");
         psiOffset=settings->GetReal(path+"/nn/psi_offset");
         minorRadius=settings->GetReal(path+"/nn/normalization_minor_radius");
         if (minorRadius==0) minorRadius=radial->GetMinorRadius();
-        if (nr<3 || !std::isfinite(cadence) || !std::isfinite(Tref) || !std::isfinite(minorRadius) || cadence<=0 || Tref<=0 || minorRadius<=0 ||
+        if (nr<3 || !std::isfinite(cadence) || !std::isfinite(minorRadius) || cadence<=0 || minorRadius<=0 ||
             !std::isfinite(radial->GetR0()) || radial->GetR0()<=0 || !std::isfinite(psiScale) || psiScale==0 || !std::isfinite(psiOffset))
             throw SettingsException("NN heat transport requires finite tokamak geometry and valid feature settings.");
         const std::string mainName=settings->GetString(path+"/nn/main_ion");
@@ -254,23 +253,30 @@ struct HeatTransportDiffusionNN::Implementation {
             }
         return features;
     }
-    void Record(real_t time,const real_t *weights) {
+    void Record(real_t time) {
         savedTimes.push_back(time); savedReady.push_back(ready?1:0); savedCorrections.push_back(correctionCount);
-        const auto *temperature=unknowns->GetUnknownData(unknowns->GetUnknownID(OptionConstants::UQTY_T_COLD));
-        for (len_t ir=0; ir<=nr; ++ir) {
-            real_t faceT=0;
-            if (ir<nr) faceT+=weights[ir]*temperature[ir];
-            if (ir>0) faceT+=(1-weights[ir])*temperature[ir-1];
-            savedBase.push_back(base[ir]); savedScaled.push_back(base[ir]*sqrt(std::max(faceT,(real_t)1e-12)/Tref));
-        }
+        for (len_t ir=0; ir<=nr; ++ir)
+            savedBase.push_back(base[ir]);
     }
 };
 
-HeatTransportDiffusionNN::HeatTransportDiffusionNN(FVM::Grid *grid,EquationSystem *equations,const std::string& path,const std::string& model)
-    : HeatTransportDiffusionTDependent(grid,nullptr,equations->GetUnknownHandler(),equations->GetSettings()->GetReal(path+"/nn/T_ref")),
+HeatTransportDiffusionNN::HeatTransportDiffusionNN(FVM::Grid *grid,EquationSystem *equations,const std::string& path,const std::string& model,
+                                                   real_t Tref,enum OptionConstants::eqterm_heat_transport_closure closure)
+    : HeatTransportDiffusionTDependent(grid,nullptr,equations->GetUnknownHandler(),Tref,closure),
       implementation(new Implementation(grid,equations,path,model)) { SetName("HeatTransportDiffusionNN"); }
 HeatTransportDiffusionNN::~HeatTransportDiffusionNN()=default;
 const real_t *HeatTransportDiffusionNN::GetBaseDiffusion(real_t) { return implementation->base.data(); }
+
+// Record base*closure at the accepted state; the solve uses the closure at the new (implicit) state.
+void HeatTransportDiffusionNN::RecordScaled() {
+    auto& state=*implementation;
+    const real_t *ncold=state.unknowns->GetUnknownData(state.unknowns->GetUnknownID(OptionConstants::UQTY_N_COLD));
+    const real_t *Tcold=state.unknowns->GetUnknownData(state.unknowns->GetUnknownID(OptionConstants::UQTY_T_COLD));
+    Profile factor(state.nr+1);
+    EvaluateClosureOnFluxGrid(ncold,Tcold,factor.data());
+    for (len_t ir=0; ir<=state.nr; ++ir)
+        state.savedScaled.push_back(state.base[ir]*factor[ir]);
+}
 
 void HeatTransportDiffusionNN::InitializeHistory() {
     auto& state=*implementation;
@@ -293,7 +299,8 @@ void HeatTransportDiffusionNN::InitializeHistory() {
     const real_t q95=Interpolate(state.initial.rho,absq,sqrt(0.95));
     if (q95<=0) throw SettingsException("NN heat transport requires positive initial q95.");
     state.quenchTime=1e-3*state.minorRadius/q95;
-    state.Record(0,deltaRadialFlux);
+    state.Record(0);
+    RecordScaled();
 }
 
 void HeatTransportDiffusionNN::AcceptStep(real_t time) {
@@ -304,7 +311,7 @@ void HeatTransportDiffusionNN::AcceptStep(real_t time) {
             throw SettingsException("NN sampling interval must be an integer multiple of the DREAM timestep.");
     }
     const real_t interval=time-state.previousTime;
-    if (interval<state.cadence-1e-12) { state.Record(time,deltaRadialFlux); return; }
+    if (interval<state.cadence-1e-12) { state.Record(time); RecordScaled(); return; }
     if (std::abs(interval-state.cadence)>1e-12)
         throw SettingsException("NN accepted-state cadence mismatch; adaptive sampling is unsupported.");
     const auto snapshot=state.ReadState();
@@ -343,7 +350,8 @@ void HeatTransportDiffusionNN::AcceptStep(real_t time) {
         } catch (const Ort::Exception& error) { throw SettingsException("NN transport inference failed: %s",error.what()); }
     }
     state.previousTime=time; state.previousEnergy=snapshot.energy; state.previousCurrent=snapshot.ip;
-    state.Record(time,deltaRadialFlux);
+    state.Record(time);
+    RecordScaled();
 }
 
 void HeatTransportDiffusionNN::SaveDiagnostics(SFile *file,const std::string& name) {
@@ -351,12 +359,13 @@ void HeatTransportDiffusionNN::SaveDiagnostics(SFile *file,const std::string& na
     file->CreateStruct(name);
     const sfilesize_t count=state.savedTimes.size(),faces=state.nr+1;
     file->WriteString(name+"/model",state.modelPath);
-    file->WriteString(name+"/profile_timing","Base profile available after each accepted state, frozen during the following solve; scaled diffusion uses the accepted state's temperature.");
-    file->WriteScalar(name+"/T_ref",state.Tref);
+    file->WriteString(name+"/profile_timing","Base profile available after each accepted state, frozen during the following solve.");
     file->WriteScalar(name+"/time_step",state.cadence);
     file->WriteScalar(name+"/psi_scale",state.psiScale);
     file->WriteScalar(name+"/psi_offset",state.psiOffset);
     file->WriteScalar(name+"/normalization_minor_radius",state.minorRadius);
+    file->WriteScalar(name+"/T_ref",GetReferenceTemperature());
+    file->WriteScalar(name+"/closure",(real_t)GetClosure());
     if (count==0) return;
     file->WriteList(name+"/t",state.savedTimes.data(),count);
     file->WriteList(name+"/ready",state.savedReady.data(),count);

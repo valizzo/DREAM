@@ -84,6 +84,8 @@
     "output_layout": "batch,rho",
     "target": "core_profiles.profiles_1d.electrons.particles.d",
     "target_units": "m^2/s",
+    "target_reference_temperature_eV": 1000.0,
+    "target_description": "Free-streaming reference diffusivity from ASCOT thermal-electron orbits traced at target_reference_temperature_eV; not temperature scaled. Apply a transport closure (e.g. sqrt(T_e/T_ref)) when using the prediction as heat diffusivity. (Field added retroactively: trained with unscaled-target DBanalysis.py, sha256 138381e7...)",
     "target_training_log10_bounds": [
       -2.0,
       5.0
@@ -208,6 +210,8 @@
     -3.0,
     3.0
   ],
+  "target_reference_temperature_eV": 1000.0,
+  "target_description": "Free-streaming reference diffusivity from ASCOT thermal-electron orbits traced at target_reference_temperature_eV; not temperature scaled. Apply a transport closure (e.g. sqrt(T_e/T_ref)) when using the prediction as heat diffusivity.",
   "feature_names": [
     "n_imp_neutral_norm",
     "Ne_ion_norm",

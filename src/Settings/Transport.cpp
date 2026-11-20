@@ -53,8 +53,13 @@ void SimulationGenerator::DefineOptions_Transport(
         DefineDataRT(mod + "/" + subname, s, "drr");
     s->DefineSetting(
         mod + "/" + subname + "/drr_T_ref",
-        "Reference temperature for prescribed heat diffusion scaled by sqrt(T_cold/T_ref) [eV].",
+        "Reference temperature at which the prescribed heat diffusion 'drr' is defined [eV].",
         (real_t)1000.0
+    );
+    s->DefineSetting(
+        mod + "/" + subname + "/drr_closure",
+        "Closure mapping the reference heat diffusion 'drr' to D(T_cold, n_cold).",
+        (int_t)OptionConstants::EQTERM_HEAT_TRANSPORT_CLOSURE_SQRT_T
     );
 
     DefineDataTR2P(mod + "/" + subname, s, "s_ar");
@@ -64,10 +69,11 @@ void SimulationGenerator::DefineOptions_Transport(
     s->DefineSetting(nn+"window_size", "NN history samples.", (int_t)12);
     s->DefineSetting(nn+"n_rho", "NN radial points.", (int_t)128);
     s->DefineSetting(nn+"time_step", "NN sampling interval [s].", (real_t)5e-6);
-    s->DefineSetting(nn+"T_ref", "NN reference temperature [eV].", (real_t)1000);
     s->DefineSetting(nn+"psi_scale", "Native-to-model fixed flux scale.", (real_t)1);
     s->DefineSetting(nn+"psi_offset", "Native-to-model fixed flux offset.", (real_t)0);
     s->DefineSetting(nn+"normalization_minor_radius", "NN normalization minor radius [m]; zero uses grid radius.", (real_t)0);
+    s->DefineSetting(nn+"T_ref", "Reference temperature at which the NN base diffusion is defined [eV].", (real_t)1000.0);
+    s->DefineSetting(nn+"closure", "Closure mapping the NN base diffusion to D(T_cold, n_cold).", (int_t)OptionConstants::EQTERM_HEAT_TRANSPORT_CLOSURE_SQRT_T);
     DefineDataTR2P(mod + "/" + subname, s, "s_drr");
     s->DefineSetting(mod + "/" + subname + "/pstar",
         "The lower momentum bound for the (source-free) runaway radial-transport region.",
@@ -395,7 +401,10 @@ bool SimulationGenerator::ConstructTransportTerm(
         if (!heat || kinetic || hasCoeff("drr", 2) || hasCoeff("ar", 2) || hasCoeff("dBB", 2))
             throw SettingsException("NN transport is heat-only and cannot be combined with prescribed transport.");
 #ifdef DREAM_HAS_ONNX_RUNTIME
-        auto *term = new HeatTransportDiffusionNN(grid, eqsys, path, s->GetString(path+"/nn/model"));
+        auto *term = new HeatTransportDiffusionNN(
+            grid, eqsys, path, s->GetString(path+"/nn/model"), s->GetReal(path+"/nn/T_ref"),
+            (enum OptionConstants::eqterm_heat_transport_closure)s->GetInteger(path+"/nn/closure")
+        );
         oprtr->AddTerm(term);
         eqsys->RegisterNNHeatTransport(term);
         hasNonTrivialTransport = true;
@@ -429,9 +438,10 @@ bool SimulationGenerator::ConstructTransportTerm(
             true      // true: Drr is defined on r flux grid
         );
         real_t Tref = s->GetReal(path + "/drr_T_ref");
+        auto closure = (enum OptionConstants::eqterm_heat_transport_closure)s->GetInteger(path + "/drr_closure");
 
         HeatTransportDiffusionTDependent *tt = new HeatTransportDiffusionTDependent(
-            grid, intp1, eqsys->GetUnknownHandler(), Tref
+            grid, intp1, eqsys->GetUnknownHandler(), Tref, closure
         );
         oprtr->AddTerm(tt);
         hasNonTrivialTransport = true;

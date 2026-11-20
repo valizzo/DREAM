@@ -18,6 +18,10 @@ TRANSPORT_MHD_LIKE_LOCAL = 7
 TRANSPORT_PRESCRIBED_T_DEPENDENT = 8
 TRANSPORT_NEURAL_NETWORK = 9
 
+# Closures mapping a reference heat diffusivity D_ref(T_ref) to D(T_cold, n_cold, ...)
+HEAT_TRANSPORT_CLOSURE_SQRT_T = 1
+HEAT_TRANSPORT_CLOSURES = (HEAT_TRANSPORT_CLOSURE_SQRT_T,)
+
 INTERP3D_NEAREST     = 0
 INTERP3D_LINEAR      = 1
 INTERP3D_LOGARITHMIC = 2
@@ -72,6 +76,7 @@ class TransportSettings:
         self.drr_pperp    = None
         self.drr_interp3d = None
         self.drr_T_ref    = 1000.0
+        self.drr_closure  = HEAT_TRANSPORT_CLOSURE_SQRT_T
         self.nn = None
 
         # Svensson pstar
@@ -138,41 +143,53 @@ class TransportSettings:
         self._prescribeCoefficient('drr', coeff=drr, t=t, r=r, p=p, xi=xi, ppar=ppar, pperp=pperp)
 
 
-    def prescribeTemperatureScaledDiffusion(self, drr, t=None, r=None, T_ref=1000.0):
+    def prescribeTemperatureScaledDiffusion(self, drr, t=None, r=None, T_ref=1000.0,
+                                            closure=HEAT_TRANSPORT_CLOSURE_SQRT_T):
         """
-        Set a prescribed heat diffusion coefficient scaled by sqrt(T_cold/T_ref).
+        Set a prescribed reference heat diffusion coefficient D_ref(t,r), defined at
+        temperature ``T_ref``, which DREAM maps to D(T_cold, n_cold) using ``closure``.
+        With the default closure, D = D_ref * sqrt(T_cold/T_ref).
 
         This transport mode is only supported for fluid heat transport.
 
-        :param drr:   Base heat diffusion coefficient D(t,r).
-        :param t:     Time grid on which the coefficient is defined.
-        :param r:     Radial grid on which the coefficient is defined.
-        :param T_ref: Reference temperature in eV.
+        :param drr:     Reference heat diffusion coefficient D_ref(t,r).
+        :param t:       Time grid on which the coefficient is defined.
+        :param r:       Radial grid on which the coefficient is defined.
+        :param T_ref:   Reference temperature in eV.
+        :param closure: Closure applied to D_ref (one of ``HEAT_TRANSPORT_CLOSURES``).
         """
         self._prescribeCoefficient('drr', coeff=drr, t=t, r=r)
         self.type = TRANSPORT_PRESCRIBED_T_DEPENDENT
         self.drr_T_ref = float(scal(T_ref))
+        self.drr_closure = _validated_closure(closure)
 
 
-    def setNeuralNetworkTransport(self, model=None, version=None, main_ion='D', T_ref=1000.0,
-                                 psi_scale=1.0, psi_offset=0.0, normalization_minor_radius=0.0):
+    def setNeuralNetworkTransport(self, model=None, version=None, main_ion='D',
+                                 psi_scale=1.0, psi_offset=0.0, normalization_minor_radius=0.0,
+                                 T_ref=None, closure=HEAT_TRANSPORT_CLOSURE_SQRT_T):
         """Configure native NN heat diffusion; zero until a real history is ready.
 
         ``model`` overrides the DREAM-owned default; ``version`` selects a bundled
         version. Flux convention is explicit; no IMAS transport table is needed.
+        The NN predicts a reference diffusivity defined at ``T_ref`` (default: the
+        model contract's ``target_reference_temperature_eV``), which is mapped to
+        D(T_cold, n_cold) by ``closure``.
         """
-        from .NNTransportModel import resolve_model
+        from .NNTransportModel import resolve_model, reference_temperature
         if self.kinetic:
             raise TransportException('NN transport is supported only for fluid heat transport')
         if any(value is not None for value in (self.ar, self.drr, self.dBB)):
             raise TransportException('NN transport cannot be combined with prescribed transport coefficients')
         graph, contract = resolve_model(model, version)
+        if T_ref is None:
+            T_ref = reference_temperature(contract)
         self.nn = {
             'model': str(graph), 'main_ion': str(main_ion),
             'time_step': float(contract['time_step_seconds']),
             'window_size': int(contract['window_size']), 'n_rho': len(contract['rho_grid']),
-            'T_ref': float(T_ref), 'psi_scale': float(psi_scale), 'psi_offset': float(psi_offset),
+            'psi_scale': float(psi_scale), 'psi_offset': float(psi_offset),
             'normalization_minor_radius': float(normalization_minor_radius),
+            'T_ref': float(T_ref), 'closure': _validated_closure(closure),
         }
         self.type = TRANSPORT_NEURAL_NETWORK
         self.verifySettings()
@@ -407,6 +424,7 @@ class TransportSettings:
         self.drr_pperp = None
         self.drr_interp3d =None
         self.drr_T_ref = 1000.0
+        self.drr_closure = HEAT_TRANSPORT_CLOSURE_SQRT_T
         
         # Svensson pstar
         self.pstar          = None
@@ -483,6 +501,8 @@ class TransportSettings:
 
         if 'drr_T_ref' in data:
             self.drr_T_ref = float(scal(data['drr_T_ref']))
+        if 'drr_closure' in data:
+            self.drr_closure = int(scal(data['drr_closure']))
 
         if 'pstar' in data:
             self.pstar = float(scal(data['pstar']))
@@ -575,6 +595,7 @@ class TransportSettings:
 
             if self.type == TRANSPORT_PRESCRIBED_T_DEPENDENT:
                 data['drr_T_ref'] = self.drr_T_ref
+                data['drr_closure'] = self.drr_closure
 
             if self.kinetic:
                 if self.drr_p is not None:
@@ -687,11 +708,14 @@ class TransportSettings:
                 raise TransportException('NN transport requires fluid model settings')
             if not self.nn['model'] or not self.nn['main_ion']:
                 raise TransportException('NN model and main ion must be specified')
-            numbers = [self.nn[name] for name in ('time_step', 'T_ref', 'psi_scale', 'psi_offset', 'normalization_minor_radius')]
-            if not np.all(np.isfinite(numbers)) or self.nn['time_step'] <= 0 or self.nn['T_ref'] <= 0 or self.nn['psi_scale'] == 0 or self.nn['normalization_minor_radius'] < 0:
-                raise TransportException('Invalid NN time, temperature, flux, or radius settings')
+            numbers = [self.nn[name] for name in ('time_step', 'psi_scale', 'psi_offset', 'normalization_minor_radius')]
+            if not np.all(np.isfinite(numbers)) or self.nn['time_step'] <= 0 or self.nn['psi_scale'] == 0 or self.nn['normalization_minor_radius'] < 0:
+                raise TransportException('Invalid NN time, flux, or radius settings')
             if self.nn['window_size'] < 2 or self.nn['n_rho'] < 3:
                 raise TransportException('NN model needs at least two temporal and three radial samples')
+            if 'T_ref' not in self.nn or not np.all(np.isfinite(self.nn['T_ref'])) or np.any(np.asarray(self.nn['T_ref']) <= 0):
+                raise TransportException('NN transport requires a finite reference temperature T_ref > 0')
+            _validated_closure(self.nn.get('closure'))
             if any(value is not None for value in (self.ar, self.drr, self.dBB)):
                 raise TransportException('NN transport cannot be combined with prescribed transport coefficients')
             self.verifyBoundaryCondition()
@@ -701,6 +725,7 @@ class TransportSettings:
                 raise TransportException("Temperature-dependent prescribed diffusion requires 'drr'.")
             if self.drr_T_ref is None or self.drr_T_ref <= 0:
                 raise TransportException("Temperature-dependent prescribed diffusion requires drr_T_ref > 0.")
+            _validated_closure(self.drr_closure)
             self.verifyBoundaryCondition()
         else:
             raise TransportException("Unrecognized transport type: {}".format(self.type))
@@ -788,5 +813,16 @@ class TransportSettings:
 class TransportException(DREAMException):
     def __init__(self, msg):
         super().__init__(msg)
+
+
+def _validated_closure(closure):
+    """Return ``closure`` as an int if it is a supported heat-transport closure."""
+    try:
+        value = int(scal(closure))
+    except (TypeError, ValueError):
+        raise TransportException('Invalid heat transport closure: {}'.format(closure))
+    if value not in HEAT_TRANSPORT_CLOSURES:
+        raise TransportException('Unsupported heat transport closure: {}'.format(closure))
+    return value
 
 

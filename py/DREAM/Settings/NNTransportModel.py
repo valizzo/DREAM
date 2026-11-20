@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 
@@ -11,6 +12,16 @@ FEATURE_NAMES = [
     'prox_q1', 'present_q2', 'grad_p', 'wth_norm', 'dwth_norm_dt_scaled',
     'ip_norm', 'dip_norm_dt_scaled', 'li', 'j_tor_norm',
 ]
+
+
+def reference_temperature(contract):
+    """Temperature [eV] at which the model's base diffusion is defined, or None if undeclared."""
+    value = contract.get('target_reference_temperature_eV')
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
 
 
 def resolve_model(model=None, version=None):
@@ -33,6 +44,11 @@ def resolve_model(model=None, version=None):
         raise ValueError('NN model input shape disagrees with its manifest')
     if contract.get('forecast_horizon_samples') != 1:
         raise ValueError('NN transport requires a one-sample-ahead model')
+    if reference_temperature(contract) is None:
+        raise ValueError(
+            'NN transport model must declare a positive target_reference_temperature_eV; '
+            'models trained on temperature-scaled diffusion are not supported'
+        )
     if hashlib.sha256(graph.read_bytes()).hexdigest() != contract['sha256']['transport.onnx']:
         raise ValueError('NN transport model checksum mismatch')
     return graph, contract

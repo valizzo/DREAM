@@ -25,6 +25,9 @@ namespace DREAM {
         void AllocateDiffCoeff();
         virtual void SetPartialDiffusionTerm(len_t, len_t) override;
 
+    protected:
+        virtual const real_t *GetBaseDiffusion(real_t time) { return this->coeffD->Eval(time); }
+
     public:
         HeatTransportDiffusion(FVM::Grid*, enum OptionConstants::momentumgrid_type, FVM::Interpolator1D*, FVM::UnknownQuantityHandler*);
         ~HeatTransportDiffusion();

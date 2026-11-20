@@ -346,6 +346,11 @@ enum eqterm_transport_type {
     EQTERM_TRANSPORT_NEURAL_NETWORK=9
 };
 
+// Closure mapping a reference (free-streaming) heat diffusivity D_ref(T_ref) to D(T_cold, n_cold, ...)
+enum eqterm_heat_transport_closure {
+    EQTERM_HEAT_TRANSPORT_CLOSURE_SQRT_T=1      // D = D_ref * sqrt(T_cold/T_ref) (collisionless free streaming)
+};
+
 enum eqterm_frozen_current_mode {
 	EQTERM_FROZEN_CURRENT_MODE_DISABLED=1,			// Disable the frozen current mode transport
 	EQTERM_FROZEN_CURRENT_MODE_CONSTANT=2,			// Assume momentum-independent radial transport

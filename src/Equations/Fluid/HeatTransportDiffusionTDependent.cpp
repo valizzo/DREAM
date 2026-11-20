@@ -1,11 +1,13 @@
 /**
- * Implementation of prescribed heat diffusion scaled by sqrt(T_cold/T_ref).
+ * Implementation of prescribed heat diffusion D_ref * f(T_cold, n_cold), where
+ * D_ref is a reference coefficient defined at T_ref and f is a selectable closure.
  */
 
 #include <algorithm>
 #include <cmath>
 #include "DREAM/Constants.hpp"
 #include "DREAM/Equations/Fluid/HeatTransportDiffusionTDependent.hpp"
+#include "DREAM/Settings/Settings.hpp"
 #include "FVM/Grid/Grid.hpp"
 #include "FVM/Interpolator1D.hpp"
 
@@ -15,10 +17,19 @@ using namespace DREAM;
 
 HeatTransportDiffusionTDependent::HeatTransportDiffusionTDependent(
     FVM::Grid *grid, FVM::Interpolator1D *D,
-    FVM::UnknownQuantityHandler *unknowns, real_t Tref
-) : FVM::DiffusionTerm(grid), coeffD(D), unknowns(unknowns), Tref(Tref) {
+    FVM::UnknownQuantityHandler *unknowns, real_t Tref,
+    enum OptionConstants::eqterm_heat_transport_closure closure
+) : FVM::DiffusionTerm(grid), coeffD(D), unknowns(unknowns), Tref(Tref), closure(closure) {
 
     SetName("HeatTransportDiffusionTDependent");
+
+    if (!std::isfinite(Tref) || Tref <= 0)
+        throw SettingsException("Temperature-dependent heat diffusion requires a finite T_ref > 0.");
+    switch (closure) {
+        case OptionConstants::EQTERM_HEAT_TRANSPORT_CLOSURE_SQRT_T: break;
+        default:
+            throw SettingsException("Unrecognized heat transport closure: %d.", (int)closure);
+    }
 
     this->id_n_cold = unknowns->GetUnknownID(OptionConstants::UQTY_N_COLD);
     this->id_T_cold = unknowns->GetUnknownID(OptionConstants::UQTY_T_COLD);
@@ -55,6 +66,46 @@ bool HeatTransportDiffusionTDependent::GridRebuilt() {
 }
 
 
+void HeatTransportDiffusionTDependent::EvaluateClosure(
+    len_t, real_t, real_t T, real_t *f, real_t *dfdn, real_t *dfdT
+) const {
+    switch (this->closure) {
+        case OptionConstants::EQTERM_HEAT_TRANSPORT_CLOSURE_SQRT_T: {
+            const real_t TSafe = std::max(T, (real_t)1e-12);
+            *f    = sqrt(TSafe / this->Tref);
+            *dfdn = 0;
+            *dfdT = 1.0 / (2.0 * sqrt(TSafe * this->Tref));
+        } break;
+
+        default:
+            throw SettingsException("Unrecognized heat transport closure: %d.", (int)this->closure);
+    }
+}
+
+
+/**
+ * Evaluate the closure factor on the radial flux grid (for diagnostics), using
+ * the same cell-to-face interpolation as Rebuild().
+ */
+void HeatTransportDiffusionTDependent::EvaluateClosureOnFluxGrid(
+    const real_t *ncold, const real_t *Tcold, real_t *f
+) const {
+    const len_t nr = this->grid->GetNr();
+    for (len_t ir = 0; ir < nr+1; ir++) {
+        real_t n=0, T=0, dfdn, dfdT;
+        if(ir<nr) {
+            n += deltaRadialFlux[ir] * ncold[ir];
+            T += deltaRadialFlux[ir] * Tcold[ir];
+        }
+        if(ir>0) {
+            n += (1-deltaRadialFlux[ir]) * ncold[ir-1];
+            T += (1-deltaRadialFlux[ir]) * Tcold[ir-1];
+        }
+        EvaluateClosure(ir, n, T, f+ir, &dfdn, &dfdT);
+    }
+}
+
+
 void HeatTransportDiffusionTDependent::Rebuild(
     const real_t t, const real_t, FVM::UnknownQuantityHandler *unknowns
 ) {
@@ -63,8 +114,6 @@ void HeatTransportDiffusionTDependent::Rebuild(
 
     const real_t *ncold = unknowns->GetUnknownData(this->id_n_cold);
     const real_t *Tcold = unknowns->GetUnknownData(this->id_T_cold);
-
-    const real_t TrefSafe = std::max(this->Tref, (real_t)1e-12);
 
     for (len_t ir = 0; ir < nr+1; ir++) {
         real_t n=0, T=0;
@@ -77,14 +126,14 @@ void HeatTransportDiffusionTDependent::Rebuild(
             T += (1-deltaRadialFlux[ir]) * Tcold[ir-1];
         }
 
-        const real_t TSafe = std::max(T, (real_t)1e-12);
-        const real_t scale = sqrt(TSafe / TrefSafe);
-        const real_t coeff = 1.5 * Constants::ec * D[ir] * scale;
+        real_t f, dfdn, dfdT;
+        EvaluateClosure(ir, n, T, &f, &dfdn, &dfdT);
+        const real_t coeff = 1.5 * Constants::ec * D[ir];
 
-        this->dDdn[ir] = coeff;
-        this->dDdT[ir] = 1.5 * Constants::ec * D[ir] * n / (2.0 * sqrt(TSafe * TrefSafe));
+        this->dDdn[ir] = coeff * (f + n*dfdn);
+        this->dDdT[ir] = coeff * n * dfdT;
 
-        Drr(ir, 0, 0) += coeff * n;
+        Drr(ir, 0, 0) += coeff * f * n;
     }
 }
 
